@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EMF · Control de Operaciones Diarias</title>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --ink:#1c2430; --muted:#6b7684; --line:#e2e6eb; --accent:#1f4e79; --ok:#1e7a4c; --err:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background:var(--bg); color:var(--ink); }
+  header { background:var(--accent); color:#fff; padding:18px 28px; }
+  header h1 { margin:0; font-size:19px; font-weight:600; }
+  header p { margin:4px 0 0; font-size:13px; opacity:.8; }
+  main { max-width:1100px; margin:24px auto; padding:0 20px; display:grid; gap:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px; }
+  .card h2 { margin:0 0 12px; font-size:15px; }
+  #drop { border:2px dashed #b8c2cc; border-radius:10px; padding:34px; text-align:center; cursor:pointer; transition:.15s; color:var(--muted); }
+  #drop.over { border-color:var(--accent); background:#eef4fa; color:var(--accent); }
+  #drop strong { color:var(--ink); }
+  .msg { margin-top:12px; font-size:13px; }
+  .msg.ok { color:var(--ok); } .msg.err { color:var(--err); } .msg.warn { color:#9a6700; }
+  .summary { display:flex; gap:24px; flex-wrap:wrap; margin-bottom:12px; font-size:13px; color:var(--muted); }
+  .summary b { color:var(--ink); font-size:15px; display:block; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { padding:6px 8px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
+  th { background:#f0f2f5; font-weight:600; position:sticky; top:0; }
+  td.n { text-align:right; font-variant-numeric:tabular-nums; }
+  .scroll { max-height:380px; overflow:auto; border:1px solid var(--line); border-radius:6px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-size:13px; cursor:pointer; }
+  button.ghost { background:transparent; color:var(--accent); border:1px solid var(--line); padding:5px 10px; }
+  button.del { background:transparent; color:var(--err); border:1px solid var(--line); padding:5px 10px; }
+  .hidden { display:none; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .empty { color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Control de Operaciones Diarias · FIP</h1>
+  <p>Convierte el CSV de la Bolsa al Excel de control. Todo se procesa en tu navegador.</p>
+</header>
+<main>
+  <section class="card">
+    <h2>Subir archivo</h2>
+    <div id="drop">
+      <strong>Arrastra aquí el CSV de la Bolsa</strong><br>o haz clic para elegirlo
+      <input type="file" id="file" accept=".csv" class="hidden">
+    </div>
+    <div id="msg" class="msg"></div>
+  </section>
+
+  <section class="card hidden" id="result">
+    <div class="row">
+      <h2 id="resTitle">Resultado</h2>
+      <button id="dl">Descargar Excel</button>
+    </div>
+    <div class="summary" id="summary"></div>
+    <div class="scroll"><table id="tbl"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Historial <span style="font-weight:400;color:var(--muted);font-size:12px">(guardado en este navegador)</span></h2>
+    <div id="hist"></div>
+  </section>
+</main>
+
+<script>
+/* ===== CORE (conversión) ===== */
+const CORREDORES = [
+  [1,'EMF','',''],[20,'SECURITY','0.020%',''],[35,'LARRAIN VIAL','0.050%','0.100%'],[47,'GBM','0.021%',''],
+  [56,'DEUTSCHE','0.000%',''],[58,'BCI','0.030%',''],[88,'SANTANDER','0.040%',''],[61,'MERRIL','0.000%',''],
+  [66,'CREDICORP CAPITAL','0.050%',''],[85,'SCOTIA','0.050%',''],[48,'SCOTIA','0.050%',''],[70,'BTG PACTUAL','0.100%','0.150%'],
+  [72,'CORPBANCA','0.000%',''],[76,'EUROAMERICA','0.000%',''],[91,'PENTA','0.000%',''],[82,'BICE','0.000%',''],
+  [83,'CRUZ DEL SUR','0.000%',''],[86,'BANCHILE','0.030%',''],[90,'CONSORCIO','0.025%',''],[51,'NEVASA','0.050%','']
+];
+const HEADERS = ['Fecha','Codigo','Tipo Operación','Cantidad','Precio','Dcto.','Comision','Iva','Abono','Cargo','Saldo','Fecha Pago','Corredor','Tipo','','Tasa','Vcto'];
+
+// Número estilo chileno ("24,8100", "1.250.000", "211761")
+function parseNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  let t = String(v || '').replace(/\s+/g, '');
+  if (!t) return 0;
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(t)) t = t.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(t)) t = t.replace(/,/g, '');
+  else if (t.includes(',') && t.includes('.')) t = t.lastIndexOf('.') > t.lastIndexOf(',') ? t.replace(/,/g, '') : t.replace(/\./g, '').replace(',', '.');
+  else t = t.replace(',', '.');
+  const n = parseFloat(t);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// feriados: Set de 'YYYY-MM-DD'
+function makeCalendar(feriados) {
+  const key = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const habil = d => d.getDay() !== 0 && d.getDay() !== 6 && !feriados.has(key(d));
+  const siguienteHabil = d => { const r = new Date(d); do r.setDate(r.getDate()+1); while (!habil(r)); return r; };
+  // PH = pagadero hoy, PM = mañana, resto (CN, T1, etc.) = T+2 hábil (igual que la app actual)
+  const fechaPago = (d, cond) => {
+    if (cond === 'PH') return habil(d) ? new Date(d) : siguienteHabil(d);
+    if (cond === 'PM') return siguienteHabil(d);
+    return siguienteHabil(siguienteHabil(d));
+  };
+  return { fechaPago, key };
+}
+
+function convertir(csvText, feriados) {
+  const cal = makeCalendar(feriados);
+  const ops = [];
+  for (const line of csvText.split(/\r?\n/)) {
+    const c = line.split(';');
+    if (c.length < 19) continue;
+    const fecha = (c[0] || '').replace(/[^0-9]/g, '');
+    let nemo = (c[11] || '').trim();
+    if (fecha.length !== 8 || !nemo) continue;
+    nemo = nemo.split(' ')[0].replace(/[^A-Za-z0-9]+$/, '').trim();
+    const esCompra = (c[18] || '').trim() === '832';
+    const codComp = parseInt(c[2]) || 0, codVend = parseInt(c[4]) || 0; // C y E
+    const nomC = (c[3] || '').trim(), nomE = (c[5] || '').trim();
+    const cod = esCompra ? codVend : codComp;
+    const fila = CORREDORES.find(x => x[0] === cod);
+    const corredor = fila ? fila[1] : (esCompra ? nomE : nomC);
+    const cant = parseNum(c[6]), precio = parseNum(c[7]);
+    const monto = parseNum(c[13]) || Math.round(cant * precio); // monto en pesos que trae la Bolsa
+    const d = new Date(+fecha.slice(0,4), +fecha.slice(4,6)-1, +fecha.slice(6,8));
+    const cond = (c[8] || '').trim();
+    ops.push({
+      fecha: d, codigo: cod, tipoOp: `${esCompra ? 'Compra' : 'Venta'} ${nemo.toLowerCase()}`, nemo,
+      cantidad: cant, precio, abono: esCompra ? 0 : monto, cargo: esCompra ? monto : 0,
+      fechaPago: cal.fechaPago(d, cond === 'PM' || cond === 'PH' ? cond : 'CN'),
+      corredor, tipo: esCompra ? 'Compra' : 'Venta'
+    });
+  }
+  return ops;
+}
+
+function excelSerial(d) { return (Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(1899, 11, 30)) / 86400000; }
+
+function construirLibro(XLSX, ops) {
+  const aoa = [HEADERS];
+  for (const o of ops) aoa.push([excelSerial(o.fecha), o.codigo, o.tipoOp, o.cantidad, o.precio, 0, 0, 0, o.abono, o.cargo, 0, excelSerial(o.fechaPago), o.corredor, o.tipo, '', '', '']);
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  const fmt = { 0:'yyyy-mm-dd', 3:'#,##0', 4:'#,##0.00', 8:'#,##0', 9:'#,##0', 11:'yyyy-mm-dd' };
+  for (let r = 1; r < aoa.length; r++) for (const [col, z] of Object.entries(fmt)) {
+    const ref = XLSX.utils.encode_cell({ r, c: +col });
+    if (ws[ref]) ws[ref].z = z;
+  }
+  ws['!cols'] = [12,8,24,15,12,10,10,10,15,15,10,12,15,8,11,8,8].map(w => ({ wch: w }));
+  const wsC = XLSX.utils.aoa_to_sheet([['Cod.','Corredor','%','% Otros'], ...CORREDORES]);
+  wsC['!cols'] = [{wch:6},{wch:20},{wch:8},{wch:8}];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'FIP');
+  XLSX.utils.book_append_sheet(wb, wsC, 'Corredores');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([]), 'Operaciones Security');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([]), 'Hoja1');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([]), 'Hoja2');
+  return wb;
+}
+
+function nombreArchivo(ops) {
+  const d = ops[0].fecha;
+  return `Control_Operaciones_Diarias_FIP_${String(d.getDate()).padStart(2,'0')}.${String(d.getMonth()+1).padStart(2,'0')}.${d.getFullYear()}.xls`;
+}
+/* ===== FIN CORE ===== */
+
+if (typeof window !== 'undefined') (function () {
+  const $ = id => document.getElementById(id);
+  const fmtN = (n, dec=0) => n.toLocaleString('es-CL', { minimumFractionDigits:dec, maximumFractionDigits:dec });
+  const fmtD = d => `${String(d.getDate()).padStart(2,'0')}-${String(d.getMonth()+1).padStart(2,'0')}-${d.getFullYear()}`;
+  const HKEY = 'emf_control_ops_historial';
+  let actual = null;
+
+  const store = {
+    get() { try { return JSON.parse(localStorage.getItem(HKEY)) || []; } catch { return []; } },
+    set(v) { try { localStorage.setItem(HKEY, JSON.stringify(v)); return true; } catch { return false; } }
+  };
+
+  async function cargarFeriados() {
+    try {
+      const r = await fetch('https://api.boostr.cl/holidays.json');
+      const j = await r.json();
+      if (j.status === 'success' && Array.isArray(j.data)) return { set: new Set(j.data.map(x => x.date)), ok: true };
+    } catch (e) {}
+    return { set: new Set(), ok: false };
+  }
+
+  function msg(text, cls) { $('msg').textContent = text; $('msg').className = 'msg ' + (cls || ''); }
+
+  function descargar(csvText, feriadosArr, nombre) {
+    const ops = convertir(csvText, new Set(feriadosArr));
+    XLSX.writeFile(construirLibro(XLSX, ops), nombre, { bookType: 'biff8' });
+  }
+
+  function mostrar(ops, nombre, aviso) {
+    const compras = ops.filter(o => o.tipo === 'Compra'), ventas = ops.filter(o => o.tipo === 'Venta');
+    const sum = a => a.reduce((s, o) => s + o.cargo + o.abono, 0);
+    $('resTitle').textContent = nombre;
+    $('summary').innerHTML =
+      `<div><b>${ops.length}</b>operaciones</div>` +
+      `<div><b>${compras.length} · $${fmtN(sum(compras))}</b>compras</div>` +
+      `<div><b>${ventas.length} · $${fmtN(sum(ventas))}</b>ventas</div>` +
+      `<div><b>${fmtD(ops[0].fechaPago)}</b>fecha pago</div>`;
+    let h = '<tr><th>Fecha</th><th>Cód.</th><th>Tipo Operación</th><th>Cantidad</th><th>Precio</th><th>Abono</th><th>Cargo</th><th>Fecha Pago</th><th>Corredor</th><th>Tipo</th></tr>';
+    for (const o of ops) h += `<tr><td>${fmtD(o.fecha)}</td><td>${o.codigo}</td><td>${o.tipoOp}</td><td class="n">${fmtN(o.cantidad)}</td><td class="n">${fmtN(o.precio,2)}</td><td class="n">${fmtN(o.abono)}</td><td class="n">${fmtN(o.cargo)}</td><td>${fmtD(o.fechaPago)}</td><td>${o.corredor}</td><td>${o.tipo}</td></tr>`;
+    $('tbl').innerHTML = h;
+    $('result').classList.remove('hidden');
+    msg(aviso || `Listo: ${ops.length} operaciones convertidas.`, aviso ? 'warn' : 'ok');
+  }
+
+  async function procesar(file) {
+    msg('Procesando…');
+    const csvText = await file.text();
+    const fer = await cargarFeriados();
+    const ops = convertir(csvText, fer.set);
+    if (!ops.length) { msg('El archivo no tiene operaciones válidas.', 'err'); $('result').classList.add('hidden'); return; }
+    const nombre = nombreArchivo(ops);
+    actual = { csvText, feriados: [...fer.set], nombre };
+    mostrar(ops, nombre, fer.ok ? '' : 'No se pudieron cargar los feriados: la fecha de pago solo considera fines de semana. Revísala.');
+    const hist = store.get().filter(x => x.origen !== file.name);
+    hist.unshift({ origen: file.name, nombre, n: ops.length, cuando: new Date().toISOString(), csvText, feriados: actual.feriados });
+    store.set(hist.slice(0, 30));
+    pintarHistorial();
+  }
+
+  function pintarHistorial() {
+    const hist = store.get();
+    if (!hist.length) { $('hist').innerHTML = '<div class="empty">Aún no hay archivos.</div>'; return; }
+    let h = '<table><tr><th>Archivo CSV</th><th>Excel</th><th>Ops.</th><th>Procesado</th><th></th></tr>';
+    hist.forEach((x, i) => {
+      const c = new Date(x.cuando);
+      h += `<tr><td>${x.origen}</td><td>${x.nombre}</td><td class="n">${x.n}</td><td>${fmtD(c)} ${c.toTimeString().slice(0,5)}</td>` +
+           `<td style="text-align:right"><button class="ghost" data-a="ver" data-i="${i}">Ver</button> <button class="ghost" data-a="dl" data-i="${i}">Descargar</button> <button class="del" data-a="del" data-i="${i}">Eliminar</button></td></tr>`;
+    });
+    $('hist').innerHTML = h + '</table>';
+  }
+
+  $('hist').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    const hist = store.get(), x = hist[+b.dataset.i]; if (!x) return;
+    if (b.dataset.a === 'dl') descargar(x.csvText, x.feriados, x.nombre);
+    if (b.dataset.a === 'ver') { actual = x; mostrar(convertir(x.csvText, new Set(x.feriados)), x.nombre); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+    if (b.dataset.a === 'del') { hist.splice(+b.dataset.i, 1); store.set(hist); pintarHistorial(); }
+  });
+
+  $('dl').addEventListener('click', () => actual && descargar(actual.csvText, actual.feriados, actual.nombre));
+  const drop = $('drop'), input = $('file');
+  drop.addEventListener('click', () => input.click());
+  input.addEventListener('change', () => { if (input.files[0]) procesar(input.files[0]); input.value = ''; });
+  drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) procesar(e.dataTransfer.files[0]); });
+  pintarHistorial();
+})();
+</script>
+</body>
+</html>
